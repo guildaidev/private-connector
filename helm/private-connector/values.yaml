@@ -39,6 +39,10 @@ destinationCA:
   existingConfigMap: ""
   key: ca.pem
 
+# Optional bundles mounted at /run/guild/destination-cas/<key>.
+destinationCAs:
+  existingConfigMap: ""
+
 resources:
   requests:
     cpu: 100m

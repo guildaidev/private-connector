@@ -163,6 +163,39 @@ them from an enrollment response. Certificate and hostname verification remain
 enabled with either system trust or an explicit CA file. Restart the connector
 after changing a CA file.
 
+## TLS for an individual HTTPS destination
+
+**Object-form destinations require `guild-private-connector` 1.0.0 or later.**
+Use the pinned image digest or versioned Helm chart from the corresponding
+[public release](https://github.com/guildaidev/private-connector/releases).
+
+```json
+{
+  "destinations": {
+    "archive": {
+      "url": "https://nas.example.org:8443",
+      "tls_profile": "tls10_aes_sha",
+      "ca_file": "/run/guild/destination-cas/storage-ca.pem"
+    }
+  }
+}
+```
+
+Set `tls_profile` only for a service that requires TLS 1.0. This profile
+permits `AES256-SHA` and `AES128-SHA` at OpenSSL security level 0.
+The connector verifies the certificate chain and host name before sending a
+request. Both buffered and streaming requests use this destination's TLS client.
+
+Use `ca_file` alone for a private CA with modern TLS. The file supplies the
+trust roots for this destination. Omit it to use the connector's normal
+destination trust settings, including `destination_ca` if configured.
+Existing URL-string destinations continue to work.
+
+For Compose, mount the public CA bundle read-only at the configured path.
+For Helm, put the same destination object under `connector.destinations` and
+set `destinationCAs.existingConfigMap` to a ConfigMap with a `storage-ca.pem`
+key. Restart each connector replica to load the configuration.
+
 ## Health, upgrades, and removal
 
 - **Liveness** checks an event-loop heartbeat in a temporary file. It stays healthy

@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 import errno
 import ssl
+import tempfile
 import unittest
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Thread
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -58,6 +60,25 @@ class LocalService(BaseHTTPRequestHandler):
         pass
 
 
+class DestinationTlsTests(unittest.TestCase):
+    def test_missing_or_invalid_ca_file_rejects_destination_at_startup(self):
+        with tempfile.TemporaryDirectory() as folder:
+            invalid = Path(folder) / "invalid.pem"
+            invalid.write_text("invalid test CA contents")
+            for ca in (Path(folder) / "missing.pem", invalid):
+                with self.subTest(ca=ca.name):
+                    destination = Destination(
+                        "archive", "https://localhost", "tls10_aes_sha", str(ca)
+                    )
+                    with self.assertRaises(ProtocolError) as raised:
+                        HttpForwarder(destinations=[destination])
+                    self.assertEqual(
+                        str(raised.exception),
+                        "Cannot configure TLS for destination 'archive'. "
+                        "Check the CA file and TLS profile support.",
+                    )
+
+
 class ForwardingTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), LocalService)
@@ -85,6 +106,25 @@ class ForwardingTests(unittest.IsolatedAsyncioTestCase):
             "expires_at": datetime.now(UTC) + timedelta(seconds=30),
         }
         return Delivery(**(fields | overrides))
+
+    async def test_unregistered_tls_destination_returns_502_before_http(self):
+        destination = Destination(
+            "archive",
+            f"https://127.0.0.1:{self.server.server_port}",
+            "tls10_aes_sha",
+        )
+        delivery = self.delivery(
+            target_id=destination.id,
+            endpoint="/namespace/ifs/data/",
+            query="detail=default&limit=1",
+        )
+        with patch.object(
+            self.server, "get_request", wraps=self.server.get_request
+        ) as accept:
+            response = await self.forwarder.forward(destination, delivery)
+        self.assertEqual(response.status, 502)
+        self.assertEqual(response.error_code, "unknown_target")
+        accept.assert_not_called()
 
     async def test_real_http_preserves_application_headers_body_and_query(self):
         delivery = self.delivery(

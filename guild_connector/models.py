@@ -17,10 +17,19 @@ class ProtocolError(ValueError):
     """An invalid configuration or Guild response."""
 
 
+LEGACY_TLS_PROFILE = "tls10_aes_sha"
+_INVALID_DESTINATION = (
+    "use a target ID of 1-255 characters and an HTTP(S) URL with a hostname "
+    "and optional port; no credentials, path, query, or fragment"
+)
+
+
 @dataclass(frozen=True)
 class Destination:
     id: str
     origin: str
+    tls_profile: str = "default"
+    ca_file: str | None = None
     url: httpx.URL = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -29,9 +38,38 @@ class Destination:
                 raise ValueError("Invalid target ID")
             object.__setattr__(self, "url", parse_origin(self.origin))
         except ValueError:
-            raise ProtocolError(
-                "A destination must have an ID and an HTTP(S) origin"
-            ) from None
+            raise ProtocolError(_INVALID_DESTINATION) from None
+        if self.tls_profile not in ("default", LEGACY_TLS_PROFILE):
+            raise ProtocolError("Unknown destination TLS profile")
+        if self.ca_file is not None and (
+            not isinstance(self.ca_file, str)
+            or not self.ca_file.strip()
+            or "\0" in self.ca_file
+        ):
+            raise ProtocolError("Expected a PEM CA file path")
+        if self.has_tls_settings and self.url.scheme != "https":
+            raise ProtocolError("Destination TLS settings require HTTPS")
+
+    @property
+    def has_tls_settings(self) -> bool:
+        return self.tls_profile != "default" or self.ca_file is not None
+
+    @classmethod
+    def from_config(cls, target_id: str, entry: object) -> Destination:
+        if isinstance(entry, str):
+            return cls(target_id, entry)
+        if not isinstance(entry, dict):
+            raise ProtocolError(_INVALID_DESTINATION)
+        if "url" not in entry or entry.keys() - {"url", "tls_profile", "ca_file"}:
+            raise ProtocolError("Expected url and optional tls_profile and ca_file")
+        if "ca_file" in entry and entry["ca_file"] is None:
+            raise ProtocolError("Expected a PEM CA file path")
+        return cls(
+            target_id,
+            entry["url"],
+            tls_profile=entry.get("tls_profile", "default"),
+            ca_file=entry.get("ca_file"),
+        )
 
 
 @dataclass(frozen=True)

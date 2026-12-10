@@ -1,3 +1,4 @@
+{{- $destinationCAConfigMap := (default dict .Values.destinationCAs).existingConfigMap -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -87,6 +88,11 @@ spec:
             timeoutSeconds: 5
             failureThreshold: 2
           volumeMounts:
+            {{- if $destinationCAConfigMap }}
+            - name: destination-cas
+              mountPath: /run/guild/destination-cas
+              readOnly: true
+            {{- end }}
             {{- if .Values.destinationCA.existingConfigMap }}
             - name: destination-ca
               mountPath: /etc/guild/destination-ca
@@ -110,6 +116,11 @@ spec:
               readOnly: true
             {{- end }}
       volumes:
+        {{- if $destinationCAConfigMap }}
+        - name: destination-cas
+          configMap:
+            name: {{ $destinationCAConfigMap | quote }}
+        {{- end }}
         {{- if .Values.destinationCA.existingConfigMap }}
         - name: destination-ca
           configMap:

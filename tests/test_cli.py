@@ -18,7 +18,7 @@ from uuid import uuid4
 
 import httpx
 
-from guild_connector.__main__ import main
+from guild_connector.__main__ import _load_config, main
 from guild_connector.identity import Identity, identity_lock
 
 
@@ -64,6 +64,46 @@ class ConfigurationCliTests(unittest.TestCase):
         self.assert_config_error(
             "Setting blocked_methods must be a list of HTTP method names"
         )
+
+    def test_destination_url_forms_accept_the_same_schemes(self):
+        for origin in ("http://internal", "https://internal"):
+            with self.subTest(origin=origin):
+                self.config["destinations"] = {
+                    "plain": origin,
+                    "object": {"url": origin},
+                    "explicit-default": {"url": origin, "tls_profile": "default"},
+                }
+                self.path.write_text(json.dumps(self.config))
+                _, destinations, _ = _load_config(self.path)
+                self.assertEqual(
+                    {
+                        key: destination.origin
+                        for key, destination in destinations.items()
+                    },
+                    dict.fromkeys(self.config["destinations"], origin),
+                )
+
+    def test_invalid_destination_tls_configuration(self):
+        for settings, message in (
+            ({"verify": False}, "Expected url and optional tls_profile and ca_file"),
+            ({"tls_profile": "unknown"}, "Unknown destination TLS profile"),
+            ({"ca_file": None}, "Expected a PEM CA file path"),
+            ({"ca_file": ""}, "Expected a PEM CA file path"),
+            (
+                {"url": "http://internal", "tls_profile": "tls10_aes_sha"},
+                "Destination TLS settings require HTTPS",
+            ),
+            (
+                {"url": "http://internal", "ca_file": "onefs.pem"},
+                "Destination TLS settings require HTTPS",
+            ),
+        ):
+            with self.subTest(settings=settings):
+                self.config["destinations"] = {
+                    "local": {"url": "https://internal"} | settings
+                }
+                self.path.write_text(json.dumps(self.config))
+                self.assert_config_error(f"Invalid destinations entry 1: {message}")
 
     def test_missing_file_reports_read_failure(self):
         self.assert_config_error(
