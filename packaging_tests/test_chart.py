@@ -79,6 +79,73 @@ class ChartTests(unittest.TestCase):
         invalid = render("connector.blockedMethods[0]=not a method")
         self.assertNotEqual(invalid.returncode, 0)
 
+    def test_destination_url_forms_accept_the_same_schemes(self):
+        for origin in ("http://internal", "https://internal"):
+            with self.subTest(origin=origin):
+                docs = self.manifests(
+                    f"connector.destinations.foo={origin}",
+                    f"connector.destinations.object.url={origin}",
+                    f"connector.destinations.explicit-default.url={origin}",
+                    "connector.destinations.explicit-default.tls_profile=default",
+                )
+                config = json.loads(docs["ConfigMap"]["data"]["connector.json"])
+                self.assertEqual(
+                    config["destinations"],
+                    {
+                        "foo": origin,
+                        "object": {"url": origin},
+                        "explicit-default": {"url": origin, "tls_profile": "default"},
+                    },
+                )
+
+    def test_destination_tls_settings_require_https(self):
+        for setting in ("tls_profile=tls10_aes_sha", "ca_file=onefs.pem"):
+            with self.subTest(setting=setting):
+                result = render(
+                    "connector.destinations.nas.url=http://internal",
+                    f"connector.destinations.nas.{setting}",
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("nas", result.stderr)
+
+    def test_metadata_scan_destination_with_private_ca(self):
+        docs = self.manifests(
+            "connector.destinations.archive.url=https://archive:8888",
+            "connector.destinations.archive.tls_profile=tls10_aes_sha",
+            "connector.destinations.archive.ca_file=/run/guild/destination-cas/onefs.pem",
+            "destinationCAs.existingConfigMap=nas-trust",
+        )
+        config = json.loads(docs["ConfigMap"]["data"]["connector.json"])
+        destination = config["destinations"]["archive"]
+        self.assertEqual(destination["url"], "https://archive:8888")
+        self.assertEqual(destination["tls_profile"], "tls10_aes_sha")
+        pod = docs["Deployment"]["spec"]["template"]["spec"]
+        mounts = pod["containers"][0]["volumeMounts"]
+        mount = next(m for m in mounts if m["name"] == "destination-cas")
+        ca_directory = Path(mount["mountPath"])
+        self.assertEqual(ca_directory / "onefs.pem", Path(destination["ca_file"]))
+        for other in mounts:
+            if other["name"] != mount["name"]:
+                self.assertFalse(ca_directory.is_relative_to(other["mountPath"]))
+        self.assertTrue(mount["readOnly"])
+        self.assertIn(
+            {"name": mount["name"], "configMap": {"name": "nas-trust"}}, pod["volumes"]
+        )
+
+    def test_absent_destination_cas_omits_volume_and_mount(self):
+        # Helm removes a default key when overridden with null, as if upgrading
+        # with reused values from a chart that did not define destinationCAs.
+        docs = self.manifests("destinationCAs=null")
+        pod = docs["Deployment"]["spec"]["template"]["spec"]
+        self.assertNotIn(
+            "destination-cas", [volume["name"] for volume in pod["volumes"]]
+        )
+        for container in pod["containers"] + pod["initContainers"]:
+            self.assertNotIn(
+                "destination-cas",
+                [mount["name"] for mount in container["volumeMounts"]],
+            )
+
     def test_destination_ca_is_mounted_read_only_for_forwarding(self):
         docs = self.manifests(
             "destinationCA.existingConfigMap=private-roots",

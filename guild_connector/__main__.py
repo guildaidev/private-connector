@@ -67,14 +67,12 @@ def _load_config(path: Path) -> tuple[dict, dict[str, Destination], Path]:
         raise ProtocolError("Setting destination_ca must be a non-empty CA bundle path")
     parse_blocked_methods(config.get("blocked_methods", []))
     destinations = {}
-    for index, (target_id, origin) in enumerate(config["destinations"].items(), 1):
+    for index, (target_id, entry) in enumerate(config["destinations"].items(), 1):
         try:
-            destinations[target_id] = Destination(target_id, origin)
-        except ProtocolError:
+            destinations[target_id] = Destination.from_config(target_id, entry)
+        except ProtocolError as error:
             raise ProtocolError(
-                f"Invalid destinations entry {index}: use a target ID of 1-255 "
-                "characters and an HTTP(S) URL with a hostname and optional port; "
-                "no credentials, path, query, or fragment"
+                f"Invalid destinations entry {index}: {error}"
             ) from None
     return config, destinations, Path(config["identity_directory"])
 

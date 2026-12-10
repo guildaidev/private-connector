@@ -75,6 +75,9 @@ uv run guild-private-connector run --config connector.json \
 For internal services signed by a private CA, set `destination_ca` to a mounted
 PEM CA bundle. See [Private CA setup](DEPLOYMENT.md#private-ca-for-internal-https-services).
 
+For per-destination CA bundles and legacy TLS, see
+[TLS for an individual HTTPS destination](DEPLOYMENT.md#tls-for-an-individual-https-destination).
+
 To block HTTP verbs such as DELETE at the connector, configure
 [`blocked_methods`](DEPLOYMENT.md#block-http-methods).
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 import ssl
 import subprocess
 import tempfile
@@ -18,6 +19,7 @@ from uuid import uuid4
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
+from guild_connector.__main__ import _load_config
 from guild_connector.connector import PrivateConnector
 from guild_connector.memory import MemoryBudget, MemorySnapshot
 from guild_connector.models import Destination, ProtocolError
@@ -129,25 +131,214 @@ class TunnelTests(unittest.IsolatedAsyncioTestCase):
         }
 
     def connector(
-        self, port, ca_file=None, rotated=None, credential=None, memory_budget=None
+        self,
+        port,
+        ca_file=None,
+        rotated=None,
+        credential=None,
+        memory_budget=None,
+        destinations=None,
+        destination_ca=None,
     ):
+        if destinations is None:
+            destinations = {
+                "local": Destination(
+                    "local", f"http://127.0.0.1:{self.http.server_port}"
+                )
+            }
         return PrivateConnector(
             tunnel=TunnelClient(
                 base_url=f"https://127.0.0.1:{port}",
                 ca_file=ca_file or str(self.cert),
                 credential=credential or self.credential,
                 rotated=rotated,
-                target_names=("local",),
+                target_names=tuple(destinations),
                 memory_budget=memory_budget
                 or MemoryBudget(
                     lambda: MemorySnapshot(512 * 1024 * 1024, 512 * 1024 * 1024)
                 ),
             ),
-            destinations={
-                "local": Destination(
-                    "local", f"http://127.0.0.1:{self.http.server_port}"
+            destinations=destinations,
+            destination_ca=destination_ca,
+        )
+
+    async def test_destination_tls_metadata_scan(self):
+        root = Path(self.files.name)
+
+        def openssl(command):
+            subprocess.run(
+                ["openssl", *shlex.split(command)],
+                cwd=root,
+                check=True,
+                capture_output=True,
+            )
+
+        openssl(
+            "req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Metadata test CA' "
+            "-keyout ca.key -out ca.pem -addext basicConstraints=critical,CA:TRUE "
+            "-addext keyUsage=critical,keyCertSign,cRLSign -addext subjectKeyIdentifier=hash"
+        )
+        openssl(
+            "req -new -newkey rsa:2048 -nodes -subj /CN=localhost -keyout onefs.key -out onefs.csr"
+        )
+        listing = b'{"children":[{"name":"sample"}]}'
+        scans = []
+
+        class MetadataHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                scans.append(
+                    (self.path, self.connection.version(), self.connection.cipher()[0])
                 )
-            },
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(listing)))
+                self.end_headers()
+                self.wfile.write(listing)
+
+            def log_message(self, format, *args):
+                pass
+
+        def serve_with_leaf(authority_key_id):
+            (root / "leaf.cnf").write_text(
+                "basicConstraints=critical,CA:FALSE\n"
+                "keyUsage=critical,digitalSignature,keyEncipherment\n"
+                "extendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost\n"
+                "subjectKeyIdentifier=hash\n"
+                f"authorityKeyIdentifier={authority_key_id}\n"
+            )
+            openssl(
+                "x509 -req -in onefs.csr -CA ca.pem -CAkey ca.key -CAcreateserial "
+                "-days 1 -sha256 -extfile leaf.cnf -out onefs.pem"
+            )
+            legacy = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            legacy.load_cert_chain(root / "onefs.pem", root / "onefs.key")
+            legacy.minimum_version = ssl.TLSVersion.TLSv1
+            legacy.maximum_version = ssl.TLSVersion.TLSv1
+            legacy.set_ciphers("AES256-SHA:@SECLEVEL=0")
+            nas = ThreadingHTTPServer(("127.0.0.1", 0), MetadataHandler)
+            nas.socket = legacy.wrap_socket(nas.socket, server_side=True)
+            thread = threading.Thread(target=nas.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(thread.join)
+            self.addCleanup(nas.server_close)
+            self.addAsyncCleanup(asyncio.to_thread, nas.shutdown)
+            return nas.server_port
+
+        port = serve_with_leaf("keyid:always")
+        missing_aki_port = serve_with_leaf("none")
+        origin = f"https://localhost:{port}"
+        ca_file = str(root / "ca.pem")
+        target = {"url": origin, "tls_profile": "tls10_aes_sha", "ca_file": ca_file}
+        config = root / "connector.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "connector_id": str(uuid4()),
+                    "control_plane_url": "https://guild.test",
+                    "identity_directory": str(root),
+                    "destinations": {
+                        "archive": target,
+                        "modern": {"url": origin, "ca_file": ca_file},
+                        "shared-ca": {"url": origin, "tls_profile": "tls10_aes_sha"},
+                        "untrusted": target | {"ca_file": str(self.cert)},
+                        "wrong-host": target | {"url": f"https://127.0.0.1:{port}"},
+                        "missing-aki": target
+                        | {"url": f"https://localhost:{missing_aki_port}"},
+                        "ordinary": origin,
+                    },
+                }
+            )
+        )
+        _, destinations, _ = _load_config(config)
+        finished = asyncio.get_running_loop().create_future()
+        stop = asyncio.Event()
+
+        async def gateway(socket):
+            try:
+                await socket.recv()
+                await socket.send(
+                    json.dumps(
+                        {"type": "ready", "protocol_version": 5, "max_in_flight": 1}
+                    )
+                )
+                for target_id in [
+                    "archive",
+                    "shared-ca",
+                    "modern",
+                    "untrusted",
+                    "wrong-host",
+                    "missing-aki",
+                    "ordinary",
+                    "unregistered",
+                    "archive",
+                ]:
+                    scan = self.request("/namespace/ifs/data/") | {
+                        "target_id": target_id,
+                        "query": "detail=default&limit=1",
+                    }
+                    await socket.send(json.dumps(scan))
+                    self.assertEqual(json.loads(await socket.recv())["type"], "ack")
+                    result = json.loads(await socket.recv())
+                    if target_id in {"archive", "shared-ca"}:
+                        self.assertEqual(result["response_status"], 200)
+                        self.assertEqual(
+                            b64decode(result["response_body_base64"]), listing
+                        )
+                    elif target_id == "unregistered":
+                        self.assertEqual(
+                            result,
+                            {
+                                "type": "error",
+                                "id": scan["id"],
+                                "error_code": "unknown_target",
+                            },
+                        )
+                    else:
+                        self.assertEqual(
+                            result.get("error_code"), "local_forward_error", target_id
+                        )
+                stream = self.request("/namespace/ifs/data/") | {
+                    "target_id": "archive",
+                    "query": "detail=default&limit=1",
+                    "stream_response": True,
+                }
+                await socket.send(json.dumps(stream))
+                self.assertEqual(json.loads(await socket.recv())["type"], "ack")
+                header = json.loads(await socket.recv())
+                self.assertEqual(
+                    (header["type"], header["response_status"]), ("response_start", 200)
+                )
+                chunk = json.loads(await socket.recv())
+                self.assertEqual(b64decode(chunk["response_body_base64"]), listing)
+                self.assertEqual(
+                    json.loads(await socket.recv())["type"], "response_end"
+                )
+                finished.set_result(None)
+                await stop.wait()
+            except Exception as error:
+                if not finished.done():
+                    finished.set_exception(error)
+
+        async with serve(
+            gateway, "127.0.0.1", 0, ssl=self.tls, subprotocols=["guild-tunnel-v5"]
+        ) as server:
+            connector = self.connector(
+                server.sockets[0].getsockname()[1],
+                destinations=destinations,
+                destination_ca=ca_file,
+            )
+            destinations["unregistered"] = Destination(
+                "unregistered", origin, "tls10_aes_sha", ca_file
+            )
+            task = asyncio.create_task(connector.run_forever(stop))
+            try:
+                await asyncio.wait_for(finished, 8)
+            finally:
+                stop.set()
+                await asyncio.wait_for(task, 3)
+        self.assertEqual(
+            scans,
+            [("/namespace/ifs/data/?detail=default&limit=1", "TLSv1", "AES256-SHA")]
+            * 4,
         )
 
     def credential(self):

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import ssl
 from base64 import b64encode
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Iterable, Sequence
 from datetime import UTC, datetime
 from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 from urllib.request import Request
@@ -13,7 +14,13 @@ from urllib.request import Request
 import httpx
 
 from .method_policy import parse_blocked_methods
-from .models import Delivery, Destination, ProxyResponse
+from .models import (
+    LEGACY_TLS_PROFILE,
+    Delivery,
+    Destination,
+    ProtocolError,
+    ProxyResponse,
+)
 from .protocol import (
     MAX_IN_FLIGHT,
     MAX_STREAM_BYTES,
@@ -31,26 +38,67 @@ class _RejectCookies(DefaultCookiePolicy):
         return False
 
 
+def _client(verify: bool | ssl.SSLContext) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        limits=httpx.Limits(max_connections=MAX_IN_FLIGHT),
+        verify=verify,
+        trust_env=False,
+        follow_redirects=False,
+        timeout=None,
+        cookies=CookieJar(policy=_RejectCookies()),
+    )
+
+
+def _default_trust(ca_file: str | None) -> ssl.SSLContext:
+    if ca_file is None:
+        return httpx.create_ssl_context(trust_env=False)
+    context = ssl.create_default_context()
+    context.load_verify_locations(cafile=ca_file)
+    return context
+
+
+def _destination_context(
+    destination: Destination, shared_ca: str | None
+) -> ssl.SSLContext:
+    try:
+        context = (
+            ssl.create_default_context(cafile=destination.ca_file)
+            if destination.ca_file is not None
+            else _default_trust(shared_ca)
+        )
+        if destination.tls_profile == LEGACY_TLS_PROFILE:
+            context.verify_flags |= ssl.VERIFY_X509_STRICT
+            context.minimum_version = ssl.TLSVersion.TLSv1
+            context.maximum_version = ssl.TLSVersion.TLSv1
+            context.set_ciphers("AES256-SHA:AES128-SHA:@SECLEVEL=0")
+    except (OSError, ValueError) as error:
+        raise ProtocolError(
+            f"Cannot configure TLS for destination {ascii(destination.id)}. Check the CA file and TLS profile support."
+        ) from error
+    return context
+
+
 class HttpForwarder:
     def __init__(
-        self, *, ca_file: str | None = None, blocked_methods: Sequence[str] = ()
+        self,
+        *,
+        ca_file: str | None = None,
+        blocked_methods: Sequence[str] = (),
+        destinations: Iterable[Destination] = (),
     ) -> None:
         self._blocked_methods = parse_blocked_methods(blocked_methods)
-        verify: bool | ssl.SSLContext = True
-        if ca_file is not None:
-            verify = ssl.create_default_context()
-            verify.load_verify_locations(cafile=ca_file)
-        self._client = httpx.AsyncClient(
-            limits=httpx.Limits(max_connections=MAX_IN_FLIGHT),
-            verify=verify,
-            trust_env=False,
-            follow_redirects=False,
-            timeout=None,
-            cookies=CookieJar(policy=_RejectCookies()),
-        )
+        self._client = _client(_default_trust(ca_file))
+        self._destination_clients = {
+            destination: _client(_destination_context(destination, ca_file))
+            for destination in destinations
+            if destination.has_tls_settings
+        }
 
     async def aclose(self) -> None:
-        await self._client.aclose()
+        await asyncio.gather(
+            self._client.aclose(),
+            *(client.aclose() for client in self._destination_clients.values()),
+        )
 
     async def forward(
         self, destination: Destination, delivery: Delivery
@@ -58,10 +106,10 @@ class HttpForwarder:
         prepared = self._prepare(destination, delivery)
         if isinstance(prepared, ProxyResponse):
             return prepared
-        url, headers = prepared
+        client, url, headers = prepared
         # Redirects are responses; following one here could send credentials to
         # an origin that the customer did not configure for this target.
-        async with self._client.stream(
+        async with client.stream(
             delivery.method,
             url,
             content=delivery.body,
@@ -112,8 +160,8 @@ class HttpForwarder:
                     }
                 yield {"type": "response_end", "id": delivery.id}
             return
-        url, headers = prepared
-        async with self._client.stream(
+        client, url, headers = prepared
+        async with client.stream(
             delivery.method,
             url,
             content=delivery.body,
@@ -157,8 +205,13 @@ class HttpForwarder:
 
     def _prepare(
         self, destination: Destination, delivery: Delivery
-    ) -> tuple[httpx.URL, dict[str, str]] | ProxyResponse:
-        if delivery.target_id != destination.id:
+    ) -> tuple[httpx.AsyncClient, httpx.URL, dict[str, str]] | ProxyResponse:
+        client = (
+            self._destination_clients.get(destination)
+            if destination.has_tls_settings
+            else self._client
+        )
+        if delivery.target_id != destination.id or client is None:
             return ProxyResponse(delivery.id, 502, {}, b"", "unknown_target")
         try:
             url = request_url(destination.url, delivery.endpoint, delivery.query)
@@ -216,4 +269,4 @@ class HttpForwarder:
             for key, value in delivery.headers.items()
             if key.lower() not in hop_headers
         }
-        return url, headers
+        return client, url, headers

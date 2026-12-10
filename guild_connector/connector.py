@@ -31,7 +31,9 @@ class PrivateConnector:
         self._tunnel = tunnel
         self._destinations = destinations
         self._forwarder = HttpForwarder(
-            ca_file=destination_ca, blocked_methods=blocked_methods
+            ca_file=destination_ca,
+            blocked_methods=blocked_methods,
+            destinations=destinations.values(),
         )
 
     async def forward(self, delivery: Delivery) -> ProxyResponse:

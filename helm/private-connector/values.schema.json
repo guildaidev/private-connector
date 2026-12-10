@@ -24,7 +24,24 @@
         "destinations": {
           "type": "object", "minProperties": 1,
           "propertyNames": {"minLength": 1},
-          "additionalProperties": {"type": "string", "pattern": "^https?://[^/?#@]+/?$"}
+          "additionalProperties": {
+            "oneOf": [
+              {"type": "string", "pattern": "^https?://[^/?#@]+/?$"},
+              {
+                "type": "object", "additionalProperties": false, "required": ["url"],
+                "properties": {
+                  "url": {"type": "string", "pattern": "^https?://[^/?#@]+/?$"},
+                  "tls_profile": {"enum": ["default", "tls10_aes_sha"]},
+                  "ca_file": {"type": "string", "pattern": "\\S"}
+                },
+                "if": {"properties": {"url": {"pattern": "^http://"}}},
+                "then": {
+                  "properties": {"tls_profile": {"const": "default"}},
+                  "not": {"required": ["ca_file"]}
+                }
+              }
+            ]
+          }
         },
         "blockedMethods": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z]{1,16}$"}},
         "maxInFlight": {"type": "integer", "minimum": 1, "description": "Deprecated and ignored. Guild controls the operating limit."}
@@ -64,6 +81,12 @@
       "properties": {
         "existingConfigMap": {"type": "string"},
         "key": {"type": "string", "minLength": 1}
+      }
+    },
+    "destinationCAs": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "existingConfigMap": {"type": "string"}
       }
     },
     "resources": {"type": "object"},
