@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shlex
 import ssl
 import subprocess
@@ -9,21 +10,59 @@ import tempfile
 import threading
 import unittest
 from base64 import b64decode
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
+from http.client import parse_headers
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
+import httpx
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
-from guild_connector.__main__ import _load_config
+from guild_connector.__main__ import _load_config, _run
 from guild_connector.connector import PrivateConnector
-from guild_connector.memory import MemoryBudget, MemorySnapshot
+from guild_connector.identity import Identity
+from guild_connector.memory import MemoryBudget, MemoryReader, MemorySnapshot
 from guild_connector.models import Destination, ProtocolError
 from guild_connector.tunnel_client import TunnelClient
+
+
+@asynccontextmanager
+async def loopback_proxy(routes, record, *, tls=None):
+    async def relay(reader, writer):
+        try:
+            while chunk := await reader.read(65536):
+                writer.write(chunk)
+                await writer.drain()
+        finally:
+            writer.close()
+
+    async def connect(reader, writer):
+        try:
+            headers = await reader.readuntil(b"\r\n\r\n")
+            method, authority, _ = headers.split(b"\r\n", 1)[0].decode().split()
+            record((method, authority, headers))
+            if method != "CONNECT" or authority not in routes:
+                writer.write(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                await writer.drain()
+                return
+            upstream, peer = await asyncio.open_connection(
+                "127.0.0.1", routes[authority]
+            )
+            writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            await writer.drain()
+            await asyncio.gather(relay(reader, peer), relay(upstream, writer))
+        finally:
+            writer.close()
+
+    async with await asyncio.start_server(connect, "127.0.0.1", 0, ssl=tls) as proxy:
+        scheme = "https" if tls else "http"
+        yield f"{scheme}://127.0.0.1:{proxy.sockets[0].getsockname()[1]}"
 
 
 class TunnelTests(unittest.IsolatedAsyncioTestCase):
@@ -161,6 +200,221 @@ class TunnelTests(unittest.IsolatedAsyncioTestCase):
             destinations=destinations,
             destination_ca=destination_ca,
         )
+
+    async def test_forward_proxy_carries_enrollment_renewal_and_tunnel_only(self):
+        with ThreadingHTTPServer(
+            ("127.0.0.1", 0), self.http.RequestHandlerClass
+        ) as https:
+            https.socket = self.tls.wrap_socket(https.socket, server_side=True)
+            thread = threading.Thread(target=https.serve_forever, daemon=True)
+            thread.start()
+            try:
+                for scheme in (None, "http", "https"):
+                    with self.subTest(scheme=scheme):
+                        await self.check_forward_proxy(scheme, https.server_port)
+            finally:
+                await asyncio.to_thread(https.shutdown)
+                thread.join()
+
+    async def check_forward_proxy(self, scheme, https_port):
+        connections, ambient_hits, api_calls = [], [], []
+        sessions = asyncio.Queue()
+        allow_renewal = asyncio.Event()
+        tunnel_id = str(uuid4())
+
+        async def gateway(socket):
+            await sessions.put(socket)
+            await socket.wait_closed()
+
+        async def api(reader, writer):
+            try:
+                request = await reader.readuntil(b"\r\n\r\n")
+                first, headers = request.split(b"\r\n", 1)
+                action = first.split()[1].decode().rsplit("/", 1)[-1]
+                headers = parse_headers(BytesIO(headers))
+                await reader.readexactly(int(headers.get("Content-Length", 0)))
+                api_calls.append((action, headers["Authorization"]))
+                if action == "renew":
+                    await allow_renewal.wait()
+                expires_in = timedelta(days=1 if action == "enroll" else 90)
+                body = json.dumps(
+                    {
+                        "status": "issued",
+                        "tunnel_id": tunnel_id,
+                        "connector_token": f"fixture-{action}",
+                        "expires_at": (datetime.now(UTC) + expires_in).isoformat(),
+                        "gateway_url": gateway_url,
+                    }
+                ).encode()
+                writer.write(
+                    f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+                    + body
+                )
+                await writer.drain()
+            finally:
+                writer.close()
+
+        async with asyncio.timeout(12), AsyncExitStack() as stack:
+            ws = await stack.enter_async_context(
+                serve(
+                    gateway,
+                    "127.0.0.1",
+                    0,
+                    ssl=self.tls,
+                    subprotocols=["guild-tunnel-v5"],
+                )
+            )
+            control = await stack.enter_async_context(
+                await asyncio.start_server(api, "127.0.0.1", 0, ssl=self.tls)
+            )
+            api_port = control.sockets[0].getsockname()[1]
+            ws_port = ws.sockets[0].getsockname()[1]
+            api_host, ws_host = f"localhost:{api_port}", f"localhost:{ws_port}"
+            gateway_url = f"https://{ws_host}"
+            proxy = await stack.enter_async_context(
+                loopback_proxy(
+                    {api_host: api_port, ws_host: ws_port},
+                    connections.append,
+                    tls=self.tls if scheme == "https" else None,
+                )
+            )
+            ambient = await stack.enter_async_context(
+                loopback_proxy({}, ambient_hits.append)
+            )
+            env = {key: ambient for key in ("http_proxy", "https_proxy", "wss_proxy")}
+            stack.enter_context(
+                patch.dict(
+                    os.environ,
+                    env
+                    | {
+                        "no_proxy": "",
+                        "NO_PROXY": "",
+                        "SSL_CERT_FILE": str(self.cert),
+                    },
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    MemoryReader,
+                    "snapshot",
+                    return_value=MemorySnapshot(512 << 20, 512 << 20),
+                )
+            )
+            folder = stack.enter_context(tempfile.TemporaryDirectory())
+            identity = Identity.create(
+                str(uuid4()), f"https://{api_host}", "fixture-enrollment"
+            )
+            settings = {
+                "connector_id": identity.connector_id,
+                "identity_directory": folder,
+                "control_plane_url": identity.control_plane_url,
+                "control_plane_ca": str(self.cert),
+                "gateway_ca": str(self.cert),
+                "destinations": {
+                    "http": f"http://127.0.0.1:{self.http.server_port}",
+                    "https": {
+                        "url": f"https://127.0.0.1:{https_port}",
+                        "ca_file": str(self.cert),
+                    },
+                },
+            }
+            if scheme:
+                settings["forward_proxy"] = proxy
+            path = Path(folder) / "connector.json"
+            path.write_text(json.dumps(settings))
+            config, destinations, directory = _load_config(path)
+            task = asyncio.create_task(
+                _run(identity, directory, destinations, config, enroll=False)
+            )
+            try:
+                socket = await sessions.get()
+                self.assertEqual(
+                    socket.request.headers["Authorization"], "Bearer fixture-enroll"
+                )
+                self.assertEqual(json.loads(await socket.recv())["type"], "hello")
+                await socket.send(
+                    json.dumps(
+                        {"type": "ready", "protocol_version": 5, "max_in_flight": 1}
+                    )
+                )
+                self.requests.clear()
+                for target in ("http", "https"):
+                    for stream in (False, True):
+                        await self.check_private_call(socket, target, stream)
+                self.assertEqual(self.requests, ["/http", "/http", "/https", "/https"])
+                allow_renewal.set()
+                renewed = json.loads(await socket.recv())
+                self.assertEqual(renewed["type"], "authenticate")
+                self.assertEqual(renewed["token"], "fixture-renew")
+            finally:
+                allow_renewal.set()
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+
+        expected_hosts = [api_host, api_host, ws_host] if scheme else []
+        self.assertCountEqual([host for _, host, _ in connections], expected_hosts)
+        for method, _, headers in connections:
+            self.assertEqual(method, "CONNECT")
+            self.assertNotIn(b"authorization:", headers.lower())
+        self.assertEqual(ambient_hits, [])
+        self.assertEqual(
+            api_calls,
+            [
+                ("enroll", "Bearer fixture-enrollment"),
+                ("renew", "Bearer fixture-enroll"),
+            ],
+        )
+
+    async def check_private_call(self, socket, target, stream):
+        path = f"/{target}"
+        call = self.request(path) | {"target_id": target, "stream_response": stream}
+        await socket.send(json.dumps(call))
+        self.assertEqual(json.loads(await socket.recv())["type"], "ack")
+        response = json.loads(await socket.recv())
+        self.assertEqual(response["response_status"], 200)
+        if stream:
+            response = json.loads(await socket.recv())
+            self.assertEqual(json.loads(await socket.recv())["type"], "response_end")
+        self.assertEqual(b64decode(response["response_body_base64"]), path.encode())
+
+    async def test_refused_forward_proxy_does_not_fall_back_to_direct(self):
+        direct_connections = []
+        attempts = asyncio.Queue()
+
+        def record_direct(reader, writer):
+            direct_connections.append(writer.get_extra_info("peername"))
+            writer.close()
+
+        async with (
+            asyncio.timeout(5),
+            await asyncio.start_server(record_direct, "127.0.0.1", 0) as origin,
+            loopback_proxy({}, attempts.put_nowait) as proxy,
+        ):
+            host = f"localhost:{origin.sockets[0].getsockname()[1]}"
+            identity = Identity.create(
+                str(uuid4()), f"https://{host}", "fixture-enrollment"
+            )
+            with self.assertRaises(httpx.ProxyError):
+                await identity.issue(Path(self.files.name), forward_proxy=proxy)
+            self.assertEqual((await attempts.get())[:2], ("CONNECT", host))
+
+            connector = PrivateConnector(
+                tunnel=TunnelClient(
+                    base_url=f"https://{host}",
+                    credential=self.credential,
+                    forward_proxy=proxy,
+                ),
+                destinations={},
+            )
+            stop = asyncio.Event()
+            task = asyncio.create_task(connector.run_forever(stop))
+            try:
+                self.assertEqual((await attempts.get())[:2], ("CONNECT", host))
+            finally:
+                stop.set()
+                await task
+        self.assertEqual(direct_connections, [])
 
     async def test_destination_tls_metadata_scan(self):
         root = Path(self.files.name)

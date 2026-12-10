@@ -70,6 +70,24 @@ class ChartTests(unittest.TestCase):
             "keep",
         )
 
+    def test_forward_proxy_is_optional_in_the_connector_config(self):
+        def config(*settings):
+            return json.loads(
+                self.manifests(*settings)["ConfigMap"]["data"]["connector.json"]
+            )
+
+        self.assertNotIn("forward_proxy", config())
+        proxy = "http://proxy.example:3128"
+        self.assertEqual(
+            config(f"connector.forwardProxy={proxy}")["forward_proxy"], proxy
+        )
+        self.assertNotEqual(
+            render(
+                "connector.forwardProxy=http://user:secret@proxy.example"
+            ).returncode,
+            0,
+        )
+
     def test_method_policy_reaches_connector_config(self):
         docs = self.manifests(
             "connector.blockedMethods[0]=DELETE", "connector.blockedMethods[1]=PATCH"

@@ -38,6 +38,7 @@ class TunnelClient:
         base_url: str,
         credential: Callable[[], tuple[str, datetime]],
         ca_file: str | None = None,
+        forward_proxy: str | None = None,
         rotated: asyncio.Event | None = None,
         refresh_requested: asyncio.Event | None = None,
         target_names: tuple[str, ...] = (),
@@ -66,6 +67,7 @@ class TunnelClient:
             )
         )
         self._ssl_context = ssl.create_default_context(cafile=ca_file)
+        self._forward_proxy = forward_proxy
         self._rotated = rotated
         self._refresh_requested = refresh_requested
         self._credential = credential
@@ -99,7 +101,7 @@ class TunnelClient:
                     ssl=self._ssl_context,
                     additional_headers={"Authorization": f"Bearer {token}"},
                     subprotocols=[DISCOVERY_SUBPROTOCOL],
-                    proxy=None,
+                    proxy=self._forward_proxy,
                     compression=None,
                     open_timeout=10,
                     close_timeout=5,

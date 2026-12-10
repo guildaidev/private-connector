@@ -32,6 +32,29 @@ The internal service URL belongs in the integration configuration itself.
 Deploying the container alone does not route an
 integration through it.
 
+## Forward proxy for connections to Guild
+
+By default, the connector connects directly to Guild. To use a forward proxy,
+add a top-level setting to your existing `connector.json`:
+
+```json
+{ "forward_proxy": "http://proxy.example.com:3128" }
+```
+
+For Helm, set `connector.forwardProxy` to the same URL. Use an `http://` or
+`https://` origin without credentials. For an HTTPS proxy, the connector must
+trust the proxy's TLS certificate.
+
+Allow HTTP CONNECT to the Guild control-plane and tunnel gateway hostnames on
+their configured ports (normally 443). Allow long-lived connections to the
+gateway. The connector verifies Guild's TLS certificate inside each proxy
+tunnel. Enrollment, credential renewal, and gateway reconnects all use the
+configured proxy. If the proxy refuses a connection, the connector retries
+through the proxy.
+
+Calls to internal services always connect directly. The connector ignores
+proxy environment variables, so internal services need no `NO_PROXY` entries.
+
 ## Docker Compose on a VM
 
 Use the released `compose.yaml` with Docker Compose 2.23.1 or later.

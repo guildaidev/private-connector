@@ -28,6 +28,7 @@ from .identity import (
 from .method_policy import parse_blocked_methods
 from .models import Destination, ProtocolError
 from .tunnel_client import TunnelClient
+from .urls import parse_origin
 
 _VERSION = version("guild-private-connector")
 
@@ -60,6 +61,14 @@ def _load_config(path: Path) -> tuple[dict, dict[str, Destination], Path]:
             raise ProtocolError(f"Setting {field} must be a non-empty string")
     if not isinstance(config["destinations"], dict) or not config["destinations"]:
         raise ProtocolError("Setting destinations must be a non-empty JSON object")
+    if "forward_proxy" in config:
+        try:
+            config["forward_proxy"] = str(parse_origin(config["forward_proxy"]))
+        except ValueError:
+            raise ProtocolError(
+                "Setting forward_proxy must be an HTTP(S) proxy origin "
+                "with a hostname and optional port"
+            ) from None
     if "destination_ca" in config and (
         not isinstance(config["destination_ca"], str)
         or not config["destination_ca"].strip()
@@ -236,12 +245,15 @@ async def _run(
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(signum, stop.set)
+    forward_proxy = config.get("forward_proxy")
     if enroll or identity.enrollment_token:
         async with asyncio.timeout(120):
             while not stop.is_set():
                 try:
                     if await identity.issue(
-                        directory, control_plane_ca=config.get("control_plane_ca")
+                        directory,
+                        control_plane_ca=config.get("control_plane_ca"),
+                        forward_proxy=forward_proxy,
                     ):
                         logging.info(
                             "Connector enrolled; private identity saved on this host"
@@ -276,6 +288,7 @@ async def _run(
     tunnel = TunnelClient(
         base_url=identity.gateway_url or "",
         ca_file=config.get("gateway_ca"),
+        forward_proxy=forward_proxy,
         credential=identity.credential,
         rotated=rotated,
         refresh_requested=refresh_requested,
@@ -296,8 +309,9 @@ async def _run(
                 directory,
                 stop,
                 rotated,
-                config.get("control_plane_ca"),
-                refresh_requested,
+                control_plane_ca=config.get("control_plane_ca"),
+                refresh_requested=refresh_requested,
+                forward_proxy=forward_proxy,
             )
         ),
     ]

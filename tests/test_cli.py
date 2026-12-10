@@ -65,6 +65,24 @@ class ConfigurationCliTests(unittest.TestCase):
             "Setting blocked_methods must be a list of HTTP method names"
         )
 
+    def test_invalid_forward_proxy_stops_before_enrollment(self):
+        for proxy in (
+            None,
+            "",
+            "socks5://proxy.example",
+            "http://user:secret@proxy.example",
+            "http://proxy.example:65536",
+            "https://proxy.example/path",
+            "http://proxy.example?secret",
+            "http://proxy.example#secret",
+        ):
+            with self.subTest(proxy=proxy):
+                self.path.write_text(json.dumps(self.config | {"forward_proxy": proxy}))
+                self.assert_config_error(
+                    "Setting forward_proxy must be an HTTP(S) proxy origin "
+                    "with a hostname and optional port"
+                )
+
     def test_destination_url_forms_accept_the_same_schemes(self):
         for origin in ("http://internal", "https://internal"):
             with self.subTest(origin=origin):

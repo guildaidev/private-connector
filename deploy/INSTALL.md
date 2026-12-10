@@ -3,6 +3,12 @@
 Use a Linux host with Docker Compose 2.23.1 or later, or an existing Kubernetes
 cluster with Helm 3. No source checkout or local build is required.
 
+If your network requires a forward proxy to reach Guild, set `forward_proxy` in
+`connector.json` or `connector.forwardProxy` in the Helm values before startup.
+Use an HTTP(S) proxy URL without credentials, such as `http://proxy.example.com:3128`.
+Allow HTTP CONNECT to the Guild control plane and gateway. Internal services
+receive calls directly.
+
 ## Docker Compose
 
 1. Download and extract the Compose bundle from the GitHub release.

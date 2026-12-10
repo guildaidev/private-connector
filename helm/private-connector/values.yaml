@@ -9,6 +9,8 @@ imagePullSecrets: []
 connector:
   id: ""
   controlPlaneUrl: ""
+  # Optional HTTP CONNECT proxy for outbound connections to Guild.
+  forwardProxy: ""
   destinations: {}
   blockedMethods: []
 
