@@ -70,6 +70,57 @@ class ChartTests(unittest.TestCase):
             "keep",
         )
 
+    def test_forward_proxy_is_optional_in_the_connector_config(self):
+        def config(*settings):
+            return json.loads(
+                self.manifests(*settings)["ConfigMap"]["data"]["connector.json"]
+            )
+
+        default = config()
+        self.assertNotIn("forward_proxy", default)
+        self.assertNotIn("forward_proxy_credentials_file", default)
+        proxy = "http://proxy.example:3128"
+        self.assertEqual(
+            config(f"connector.forwardProxy={proxy}")["forward_proxy"], proxy
+        )
+        self.assertNotEqual(
+            render(
+                "connector.forwardProxy=http://user:secret@proxy.example"
+            ).returncode,
+            0,
+        )
+
+    def test_existing_proxy_secret_is_available_for_enrollment_and_renewal(self):
+        setting = "connector.forwardProxyCredentialsSecret=corporate-proxy"
+        docs = self.manifests(
+            "connector.forwardProxy=https://proxy.example:8443", setting
+        )
+        self.assertNotIn("Secret", docs)
+        config = json.loads(docs["ConfigMap"]["data"]["connector.json"])
+        pod = docs["Deployment"]["spec"]["template"]["spec"]
+        volume = next(
+            v
+            for v in pod["volumes"]
+            if v.get("secret", {}).get("secretName") == "corporate-proxy"
+        )
+        secret = volume["secret"]
+        self.assertFalse(secret.get("optional", False))
+        self.assertEqual(secret["defaultMode"], 0o440)
+        (item,) = secret["items"]
+        self.assertEqual(item["key"], "credentials.json")
+        for container in pod["containers"] + pod["initContainers"]:
+            mount = next(
+                m for m in container["volumeMounts"] if m["name"] == volume["name"]
+            )
+            self.assertTrue(mount["readOnly"])
+            self.assertEqual(
+                Path(mount["mountPath"]) / item["path"],
+                Path(config["forward_proxy_credentials_file"]),
+            )
+        missing_proxy = render(setting)
+        self.assertNotEqual(missing_proxy.returncode, 0)
+        self.assertIn("requires connector.forwardProxy", missing_proxy.stderr)
+
     def test_method_policy_reaches_connector_config(self):
         docs = self.manifests(
             "connector.blockedMethods[0]=DELETE", "connector.blockedMethods[1]=PATCH"

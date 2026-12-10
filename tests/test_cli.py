@@ -20,6 +20,7 @@ import httpx
 
 from guild_connector.__main__ import _load_config, main
 from guild_connector.identity import Identity, identity_lock
+from guild_connector.models import ProtocolError
 
 
 class ConfigurationCliTests(unittest.TestCase):
@@ -64,6 +65,43 @@ class ConfigurationCliTests(unittest.TestCase):
         self.assert_config_error(
             "Setting blocked_methods must be a list of HTTP method names"
         )
+
+    def test_invalid_forward_proxy_stops_before_enrollment(self):
+        for proxy in (
+            None,
+            "",
+            "socks5://proxy.example",
+            "http://user:secret@proxy.example",
+            "http://proxy.example:65536",
+            "https://proxy.example/path",
+            "http://proxy.example?secret",
+            "http://proxy.example#secret",
+        ):
+            with self.subTest(proxy=proxy):
+                self.path.write_text(json.dumps(self.config | {"forward_proxy": proxy}))
+                self.assert_config_error(
+                    "Setting forward_proxy must be an HTTP(S) proxy origin "
+                    "with a hostname and optional port"
+                )
+
+    def test_proxy_credentials_file_requires_an_explicit_proxy_and_path(self):
+        for settings, message in (
+            (
+                {"forward_proxy_credentials_file": "/run/secrets/proxy"},
+                "forward_proxy_credentials_file requires forward_proxy",
+            ),
+            (
+                {
+                    "forward_proxy": "https://proxy.example",
+                    "forward_proxy_credentials_file": "",
+                },
+                "forward_proxy_credentials_file must be a non-empty file path",
+            ),
+        ):
+            with self.subTest(settings=settings):
+                self.path.write_text(json.dumps(self.config | settings))
+                with self.assertRaisesRegex(ProtocolError, message):
+                    _load_config(self.path)
 
     def test_destination_url_forms_accept_the_same_schemes(self):
         for origin in ("http://internal", "https://internal"):

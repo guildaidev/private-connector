@@ -50,6 +50,11 @@ spec:
             - name: enrollment
               mountPath: /run/enrollment
               readOnly: true
+            {{- if .Values.connector.forwardProxyCredentialsSecret }}
+            - name: proxy-auth
+              mountPath: /run/guild/proxy-auth
+              readOnly: true
+            {{- end }}
             - name: config
               mountPath: /etc/guild
               readOnly: true
@@ -88,6 +93,11 @@ spec:
             timeoutSeconds: 5
             failureThreshold: 2
           volumeMounts:
+            {{- if .Values.connector.forwardProxyCredentialsSecret }}
+            - name: proxy-auth
+              mountPath: /run/guild/proxy-auth
+              readOnly: true
+            {{- end }}
             {{- if $destinationCAConfigMap }}
             - name: destination-cas
               mountPath: /run/guild/destination-cas
@@ -116,6 +126,15 @@ spec:
               readOnly: true
             {{- end }}
       volumes:
+        {{- with .Values.connector.forwardProxyCredentialsSecret }}
+        - name: proxy-auth
+          secret:
+            secretName: {{ . | quote }}
+            defaultMode: 0440
+            items:
+              - key: credentials.json
+                path: credentials.json
+        {{- end }}
         {{- if $destinationCAConfigMap }}
         - name: destination-cas
           configMap:

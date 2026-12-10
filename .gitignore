@@ -12,6 +12,7 @@ __pycache__/
 **/.env.*
 !**/.env.example
 **/enrollment-token
+**/proxy-credentials.json
 **/enrollment/
 **/identity/
 **/identity.json

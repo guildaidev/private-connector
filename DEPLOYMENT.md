@@ -32,6 +32,78 @@ The internal service URL belongs in the integration configuration itself.
 Deploying the container alone does not route an
 integration through it.
 
+## Forward proxy for connections to Guild
+
+By default, the connector connects directly to Guild. To use a forward proxy,
+add a top-level setting to your existing `connector.json`:
+
+```json
+{ "forward_proxy": "http://proxy.example.com:3128" }
+```
+
+For Helm, set `connector.forwardProxy` to the same URL. Use an HTTP or HTTPS
+origin. Keep the username and password in a separate secret. For an HTTPS
+proxy, the connector must trust the proxy's TLS certificate.
+
+Allow HTTP CONNECT to the Guild control-plane and tunnel gateway hostnames on
+their configured ports (normally 443). Allow long-lived connections to the
+gateway. The connector verifies Guild's TLS certificate inside each proxy
+tunnel. Enrollment, credential renewal, and gateway reconnects all use the
+configured proxy. If the proxy refuses a connection, the connector retries
+through the proxy.
+
+Calls to internal services always connect directly. The connector ignores
+proxy environment variables, so internal services need no `NO_PROXY` entries.
+
+### Proxy authentication
+
+For a proxy that requires Basic authentication, store a UTF-8 JSON file named
+`proxy-credentials.json` in your secret store. Use the actual username and
+password as strings. The connector handles URL encoding.
+
+```json
+{ "username": "YOUR_PROXY_USERNAME", "password": "YOUR_PROXY_PASSWORD" }
+```
+
+Use an `https://` proxy to encrypt the credentials on the connection to the
+proxy. With an `http://` proxy, Basic credentials travel in cleartext before
+the TLS connection to Guild begins. Only the proxy receives the proxy
+authentication header. Each new connection reads the mounted file again, so a
+new password takes effect once the secret update is visible in the container.
+
+**Docker Compose.** Give UID 10001 read access to the secret file. Add a
+`compose.override.yaml` beside the released Compose file:
+
+```yaml
+services:
+  connector:
+    secrets: [proxy-credentials]
+secrets:
+  proxy-credentials:
+    file: ./proxy-credentials.json
+```
+
+Set these fields in your existing `connector.json`:
+
+```json
+{
+  "forward_proxy": "https://proxy.example.com:8443",
+  "forward_proxy_credentials_file": "/run/secrets/proxy-credentials"
+}
+```
+
+**Helm.** Create a Secret in the connector namespace with a `credentials.json`
+key. For example, use a file from your secret store:
+
+```sh
+kubectl -n guild-connector create secret generic connector-proxy-auth \
+  --from-file=credentials.json=proxy-credentials.json
+```
+
+Set `connector.forwardProxy` to the proxy URL and
+`connector.forwardProxyCredentialsSecret` to `connector-proxy-auth`.
+Keep this Secret mounted after enrollment. Renewal and tunnel reconnects use it.
+
 ## Docker Compose on a VM
 
 Use the released `compose.yaml` with Docker Compose 2.23.1 or later.

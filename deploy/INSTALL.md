@@ -3,6 +3,20 @@
 Use a Linux host with Docker Compose 2.23.1 or later, or an existing Kubernetes
 cluster with Helm 3. No source checkout or local build is required.
 
+If your network requires a forward proxy to reach Guild, set `forward_proxy` in
+`connector.json` or `connector.forwardProxy` in the Helm values before startup.
+Use an HTTP(S) proxy URL without embedded credentials, such as `https://proxy.example.com:8443`.
+Allow HTTP CONNECT to the Guild control plane and gateway. Internal services
+receive calls directly.
+
+For Basic proxy authentication, mount a JSON file with `username` and
+`password` string fields. For Compose, set `forward_proxy_credentials_file`
+to its path inside the container. For Helm, put the file in an existing Secret
+under the key `credentials.json` and set `connector.forwardProxyCredentialsSecret`
+to that Secret's name. Keep the secret available for renewal and reconnects.
+Use an HTTPS proxy to protect the password in transit. See the
+[Compose and Helm examples](https://github.com/guildaidev/private-connector/blob/main/DEPLOYMENT.md#proxy-authentication).
+
 ## Docker Compose
 
 1. Download and extract the Compose bundle from the GitHub release.

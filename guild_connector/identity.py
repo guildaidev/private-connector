@@ -20,6 +20,7 @@ from uuid import UUID, uuid4
 
 import httpx
 
+from .forward_proxy import ForwardProxy, ProxyCredentialsError
 from .models import ProtocolError
 
 log = logging.getLogger(__name__)
@@ -51,6 +52,10 @@ def control_plane_api_base(url: str) -> str:
 
 
 def http_error_message(error: httpx.HTTPError, operation: str) -> str:
+    if isinstance(error, ProxyCredentialsError):
+        return f"{operation} failed. {error}"
+    if isinstance(error, httpx.ProxyError):
+        return f"{operation} failed at the forward proxy. Check proxy authentication and CONNECT access"
     if isinstance(error, httpx.HTTPStatusError):
         return f"{operation} failed with HTTP {error.response.status_code}"
     if isinstance(error, httpx.TimeoutException):
@@ -155,7 +160,11 @@ class Identity:
         atomic_write(directory / "identity.json", json.dumps(asdict(self)))
 
     async def issue(
-        self, directory: Path, *, control_plane_ca: str | None = None
+        self,
+        directory: Path,
+        *,
+        control_plane_ca: str | None = None,
+        forward_proxy: ForwardProxy | None = None,
     ) -> bool:
         api_base = control_plane_api_base(self.control_plane_url)
         action = "enroll" if self.enrollment_token else "renew"
@@ -171,6 +180,7 @@ class Identity:
             )
         async with httpx.AsyncClient(
             verify=ssl.create_default_context(cafile=control_plane_ca),
+            proxy=await forward_proxy.connection_url() if forward_proxy else None,
             trust_env=False,
             follow_redirects=False,
             timeout=15,
@@ -261,6 +271,8 @@ async def renew_identity(
     rotated: asyncio.Event,
     control_plane_ca: str | None = None,
     refresh_requested: asyncio.Event | None = None,
+    *,
+    forward_proxy: ForwardProxy | None = None,
 ) -> None:
     retry = 2.0
     retrying = False
@@ -284,7 +296,11 @@ async def renew_identity(
         if refresh_requested is not None:
             refresh_requested.clear()
         try:
-            if await identity.issue(directory, control_plane_ca=control_plane_ca):
+            if await identity.issue(
+                directory,
+                control_plane_ca=control_plane_ca,
+                forward_proxy=forward_proxy,
+            ):
                 rotated.set()
                 retry = 2.0
                 retrying = False
