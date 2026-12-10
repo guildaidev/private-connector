@@ -77,7 +77,9 @@ PEM CA bundle. See [Private CA setup](DEPLOYMENT.md#private-ca-for-internal-http
 
 If your network requires a [forward proxy](DEPLOYMENT.md#forward-proxy-for-connections-to-guild),
 set `forward_proxy` for enrollment, renewal, and the tunnel to Guild. Calls to
-internal services go directly to their configured destinations.
+internal services go directly to their configured destinations. For a proxy
+that requires a username and password, mount a
+[Basic authentication secret](DEPLOYMENT.md#proxy-authentication).
 
 For per-destination CA bundles and legacy TLS, see
 [TLS for an individual HTTPS destination](DEPLOYMENT.md#tls-for-an-individual-https-destination).

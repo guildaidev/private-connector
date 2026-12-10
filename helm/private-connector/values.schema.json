@@ -22,6 +22,7 @@
         "id": {"type": "string", "pattern": "^[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$"},
         "controlPlaneUrl": {"type": "string", "pattern": "^https://[^/?#@]+(/[^?#]*)?$"},
         "forwardProxy": {"type": "string", "pattern": "^(https?://[^/?#@\\s]+/?)?$"},
+        "forwardProxyCredentialsSecret": {"type": "string"},
         "destinations": {
           "type": "object", "minProperties": 1,
           "propertyNames": {"minLength": 1},

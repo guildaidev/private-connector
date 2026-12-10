@@ -11,6 +11,8 @@ connector:
   controlPlaneUrl: ""
   # Optional HTTP CONNECT proxy for outbound connections to Guild.
   forwardProxy: ""
+  # Existing Secret with a credentials.json key for Basic proxy authentication.
+  forwardProxyCredentialsSecret: ""
   destinations: {}
   blockedMethods: []
 

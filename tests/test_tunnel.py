@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
@@ -26,6 +26,7 @@ from websockets.exceptions import ConnectionClosed
 
 from guild_connector.__main__ import _load_config, _run
 from guild_connector.connector import PrivateConnector
+from guild_connector.forward_proxy import ForwardProxy, ProxyCredentialsError
 from guild_connector.identity import Identity
 from guild_connector.memory import MemoryBudget, MemoryReader, MemorySnapshot
 from guild_connector.models import Destination, ProtocolError
@@ -33,7 +34,7 @@ from guild_connector.tunnel_client import TunnelClient
 
 
 @asynccontextmanager
-async def loopback_proxy(routes, record, *, tls=None):
+async def loopback_proxy(routes, record, *, tls=None, authorization=None):
     async def relay(reader, writer):
         try:
             while chunk := await reader.read(65536):
@@ -47,6 +48,14 @@ async def loopback_proxy(routes, record, *, tls=None):
             headers = await reader.readuntil(b"\r\n\r\n")
             method, authority, _ = headers.split(b"\r\n", 1)[0].decode().split()
             record((method, authority, headers))
+            fields = parse_headers(BytesIO(headers.split(b"\r\n", 1)[1]))
+            if authorization and fields.get("Proxy-Authorization") != authorization():
+                writer.write(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\n"
+                    b'Proxy-Authenticate: Basic realm="test"\r\nContent-Length: 0\r\n\r\n'
+                )
+                await writer.drain()
+                return
             if method != "CONNECT" or authority not in routes:
                 writer.write(b"HTTP/1.1 403 Forbidden\r\n\r\n")
                 await writer.drain()
@@ -101,6 +110,8 @@ class TunnelTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.requests = []
         requests = self.requests
+        self.service_auth = []
+        service_auth = self.service_auth
         self.release_slow = threading.Event()
         self.slow_started = threading.Event()
         release_slow, slow_started = self.release_slow, self.slow_started
@@ -108,6 +119,12 @@ class TunnelTests(unittest.IsolatedAsyncioTestCase):
         class LocalService(BaseHTTPRequestHandler):
             def do_GET(self):
                 requests.append(self.path)
+                service_auth.append(
+                    (
+                        self.headers.get("Authorization"),
+                        self.headers.get("Proxy-Authorization"),
+                    )
+                )
                 if self.path == "/stream":
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
@@ -209,15 +226,28 @@ class TunnelTests(unittest.IsolatedAsyncioTestCase):
             thread = threading.Thread(target=https.serve_forever, daemon=True)
             thread.start()
             try:
-                for scheme in (None, "http", "https"):
-                    with self.subTest(scheme=scheme):
-                        await self.check_forward_proxy(scheme, https.server_port)
+                for scheme, auth in (
+                    (None, False),
+                    ("http", False),
+                    ("https", False),
+                    ("http", True),
+                    ("https", True),
+                ):
+                    with self.subTest(scheme=scheme, auth=auth):
+                        await self.check_forward_proxy(scheme, https.server_port, auth)
             finally:
                 await asyncio.to_thread(https.shutdown)
                 thread.join()
 
-    async def check_forward_proxy(self, scheme, https_port):
+    async def check_forward_proxy(self, scheme, https_port, auth):
         connections, ambient_hits, api_calls = [], [], []
+        credentials = {"username": "proxy-user@office", "password": "tést:/?#@%2F+ x"}
+
+        def basic_auth():
+            pair = f"{credentials['username']}:{credentials['password']}".encode()
+            return "Basic " + b64encode(pair).decode("ascii")
+
+        enrollment_auth = basic_auth() if auth else None
         sessions = asyncio.Queue()
         allow_renewal = asyncio.Event()
         tunnel_id = str(uuid4())
@@ -233,7 +263,16 @@ class TunnelTests(unittest.IsolatedAsyncioTestCase):
                 action = first.split()[1].decode().rsplit("/", 1)[-1]
                 headers = parse_headers(BytesIO(headers))
                 await reader.readexactly(int(headers.get("Content-Length", 0)))
-                api_calls.append((action, headers["Authorization"]))
+                api_calls.append(
+                    (
+                        action,
+                        headers["Authorization"],
+                        headers.get("Proxy-Authorization"),
+                    )
+                )
+                if auth and action == "enroll":
+                    credentials["password"] = "rotated:/?#@%5B"
+                    secret.write_text(json.dumps(credentials))
                 if action == "renew":
                     await allow_renewal.wait()
                 expires_in = timedelta(days=1 if action == "enroll" else 90)
@@ -276,6 +315,7 @@ class TunnelTests(unittest.IsolatedAsyncioTestCase):
                     {api_host: api_port, ws_host: ws_port},
                     connections.append,
                     tls=self.tls if scheme == "https" else None,
+                    authorization=basic_auth if auth else None,
                 )
             )
             ambient = await stack.enter_async_context(
@@ -320,6 +360,10 @@ class TunnelTests(unittest.IsolatedAsyncioTestCase):
             }
             if scheme:
                 settings["forward_proxy"] = proxy
+            if auth:
+                secret = Path(folder) / "proxy-credentials.json"
+                secret.write_text(json.dumps(credentials))
+                settings["forward_proxy_credentials_file"] = str(secret)
             path = Path(folder) / "connector.json"
             path.write_text(json.dumps(settings))
             config, destinations, directory = _load_config(path)
@@ -331,6 +375,7 @@ class TunnelTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     socket.request.headers["Authorization"], "Bearer fixture-enroll"
                 )
+                self.assertNotIn("Proxy-Authorization", socket.request.headers)
                 self.assertEqual(json.loads(await socket.recv())["type"], "hello")
                 await socket.send(
                     json.dumps(
@@ -338,10 +383,14 @@ class TunnelTests(unittest.IsolatedAsyncioTestCase):
                     )
                 )
                 self.requests.clear()
+                self.service_auth.clear()
                 for target in ("http", "https"):
                     for stream in (False, True):
                         await self.check_private_call(socket, target, stream)
                 self.assertEqual(self.requests, ["/http", "/http", "/https", "/https"])
+                self.assertEqual(
+                    self.service_auth, [("Bearer service-fixture", None)] * 4
+                )
                 allow_renewal.set()
                 renewed = json.loads(await socket.recv())
                 self.assertEqual(renewed["type"], "authenticate")
@@ -354,21 +403,30 @@ class TunnelTests(unittest.IsolatedAsyncioTestCase):
 
         expected_hosts = [api_host, api_host, ws_host] if scheme else []
         self.assertCountEqual([host for _, host, _ in connections], expected_hosts)
+        observed_auth = []
         for method, _, headers in connections:
             self.assertEqual(method, "CONNECT")
-            self.assertNotIn(b"authorization:", headers.lower())
+            fields = parse_headers(BytesIO(headers.split(b"\r\n", 1)[1]))
+            self.assertNotIn("Authorization", fields)
+            observed_auth.append(fields.get("Proxy-Authorization"))
+        subsequent_auth = basic_auth() if auth else None
+        self.assertEqual(
+            observed_auth,
+            [enrollment_auth, subsequent_auth, subsequent_auth] if scheme else [],
+        )
         self.assertEqual(ambient_hits, [])
         self.assertEqual(
             api_calls,
             [
-                ("enroll", "Bearer fixture-enrollment"),
-                ("renew", "Bearer fixture-enroll"),
+                ("enroll", "Bearer fixture-enrollment", None),
+                ("renew", "Bearer fixture-enroll", None),
             ],
         )
 
     async def check_private_call(self, socket, target, stream):
         path = f"/{target}"
         call = self.request(path) | {"target_id": target, "stream_response": stream}
+        call["headers"] = {"Authorization": "Bearer service-fixture"}
         await socket.send(json.dumps(call))
         self.assertEqual(json.loads(await socket.recv())["type"], "ack")
         response = json.loads(await socket.recv())
@@ -379,8 +437,14 @@ class TunnelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(b64decode(response["response_body_base64"]), path.encode())
 
     async def test_refused_forward_proxy_does_not_fall_back_to_direct(self):
+        for auth in (False, True):
+            with self.subTest(auth=auth):
+                await self.check_refused_proxy(auth)
+
+    async def check_refused_proxy(self, auth):
         direct_connections = []
         attempts = asyncio.Queue()
+        required_header = "Basic " + b64encode(b"required:password").decode("ascii")
 
         def record_direct(reader, writer):
             direct_connections.append(writer.get_extra_info("peername"))
@@ -389,21 +453,34 @@ class TunnelTests(unittest.IsolatedAsyncioTestCase):
         async with (
             asyncio.timeout(5),
             await asyncio.start_server(record_direct, "127.0.0.1", 0) as origin,
-            loopback_proxy({}, attempts.put_nowait) as proxy,
+            loopback_proxy(
+                {},
+                attempts.put_nowait,
+                authorization=(lambda: required_header) if auth else None,
+            ) as proxy,
         ):
             host = f"localhost:{origin.sockets[0].getsockname()[1]}"
+            settings = {"forward_proxy": proxy}
+            if auth:
+                folder = self.enterContext(tempfile.TemporaryDirectory())
+                secret = Path(folder) / "proxy-credentials.json"
+                secret.write_text(
+                    json.dumps({"username": "wrong", "password": "fixture-password"})
+                )
+                settings["forward_proxy_credentials_file"] = str(secret)
+            forward_proxy = ForwardProxy.from_config(settings)
             identity = Identity.create(
                 str(uuid4()), f"https://{host}", "fixture-enrollment"
             )
-            with self.assertRaises(httpx.ProxyError):
-                await identity.issue(Path(self.files.name), forward_proxy=proxy)
+            with self.assertRaisesRegex(httpx.ProxyError, "407" if auth else "403"):
+                await identity.issue(Path(self.files.name), forward_proxy=forward_proxy)
             self.assertEqual((await attempts.get())[:2], ("CONNECT", host))
 
             connector = PrivateConnector(
                 tunnel=TunnelClient(
                     base_url=f"https://{host}",
                     credential=self.credential,
-                    forward_proxy=proxy,
+                    forward_proxy=forward_proxy,
                 ),
                 destinations={},
             )
@@ -415,6 +492,38 @@ class TunnelTests(unittest.IsolatedAsyncioTestCase):
                 stop.set()
                 await task
         self.assertEqual(direct_connections, [])
+
+    async def test_invalid_proxy_secret_does_not_contact_the_proxy(self):
+        connections = []
+        async with loopback_proxy({}, connections.append) as proxy:
+            with tempfile.TemporaryDirectory() as folder:
+                directory = Path(folder)
+                file = directory / "proxy-credentials.json"
+                forward_proxy = ForwardProxy.from_config(
+                    {
+                        "forward_proxy": proxy,
+                        "forward_proxy_credentials_file": str(file),
+                    }
+                )
+                identity = Identity.create(
+                    str(uuid4()), f"https://127.0.0.1:{self.http.server_port}", "grant"
+                )
+                for contents in (
+                    None,
+                    b"\xff",
+                    b"invalid-json-fixture",
+                    b"[]",
+                    b'{"username":"missing-password"}',
+                    b'{"username":"bad:name","password":"secret-fixture"}',
+                    b'{"username":"user","password":"secret-fixture\\n"}',
+                ):
+                    with self.subTest(contents=contents):
+                        if contents is not None:
+                            file.write_bytes(contents)
+                        with self.assertRaises(ProxyCredentialsError) as raised:
+                            await identity.issue(directory, forward_proxy=forward_proxy)
+                        self.assertNotIn("fixture", str(raised.exception))
+        self.assertEqual(connections, [])
 
     async def test_destination_tls_metadata_scan(self):
         root = Path(self.files.name)

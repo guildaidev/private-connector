@@ -17,6 +17,7 @@ from pathlib import Path
 import httpx
 
 from .connector import PrivateConnector
+from .forward_proxy import ForwardProxy
 from .health import report_health
 from .identity import (
     Identity,
@@ -28,7 +29,6 @@ from .identity import (
 from .method_policy import parse_blocked_methods
 from .models import Destination, ProtocolError
 from .tunnel_client import TunnelClient
-from .urls import parse_origin
 
 _VERSION = version("guild-private-connector")
 
@@ -61,14 +61,7 @@ def _load_config(path: Path) -> tuple[dict, dict[str, Destination], Path]:
             raise ProtocolError(f"Setting {field} must be a non-empty string")
     if not isinstance(config["destinations"], dict) or not config["destinations"]:
         raise ProtocolError("Setting destinations must be a non-empty JSON object")
-    if "forward_proxy" in config:
-        try:
-            config["forward_proxy"] = str(parse_origin(config["forward_proxy"]))
-        except ValueError:
-            raise ProtocolError(
-                "Setting forward_proxy must be an HTTP(S) proxy origin "
-                "with a hostname and optional port"
-            ) from None
+    config["forward_proxy"] = ForwardProxy.from_config(config)
     if "destination_ca" in config and (
         not isinstance(config["destination_ca"], str)
         or not config["destination_ca"].strip()

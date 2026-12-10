@@ -10,6 +10,12 @@ data:
     {{- with .Values.connector.forwardProxy }}
     {{- $_ := set $config "forward_proxy" . }}
     {{- end }}
+    {{- if .Values.connector.forwardProxyCredentialsSecret }}
+    {{- if not .Values.connector.forwardProxy }}
+    {{- fail "connector.forwardProxyCredentialsSecret requires connector.forwardProxy" }}
+    {{- end }}
+    {{- $_ := set $config "forward_proxy_credentials_file" "/run/guild/proxy-auth/credentials.json" }}
+    {{- end }}
     {{- if .Values.controlPlaneCA.existingConfigMap }}
     {{- $_ := set $config "control_plane_ca" "/etc/guild/ca/ca.pem" }}
     {{- end }}

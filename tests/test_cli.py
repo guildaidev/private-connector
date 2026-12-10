@@ -20,6 +20,7 @@ import httpx
 
 from guild_connector.__main__ import _load_config, main
 from guild_connector.identity import Identity, identity_lock
+from guild_connector.models import ProtocolError
 
 
 class ConfigurationCliTests(unittest.TestCase):
@@ -82,6 +83,25 @@ class ConfigurationCliTests(unittest.TestCase):
                     "Setting forward_proxy must be an HTTP(S) proxy origin "
                     "with a hostname and optional port"
                 )
+
+    def test_proxy_credentials_file_requires_an_explicit_proxy_and_path(self):
+        for settings, message in (
+            (
+                {"forward_proxy_credentials_file": "/run/secrets/proxy"},
+                "forward_proxy_credentials_file requires forward_proxy",
+            ),
+            (
+                {
+                    "forward_proxy": "https://proxy.example",
+                    "forward_proxy_credentials_file": "",
+                },
+                "forward_proxy_credentials_file must be a non-empty file path",
+            ),
+        ):
+            with self.subTest(settings=settings):
+                self.path.write_text(json.dumps(self.config | settings))
+                with self.assertRaisesRegex(ProtocolError, message):
+                    _load_config(self.path)
 
     def test_destination_url_forms_accept_the_same_schemes(self):
         for origin in ("http://internal", "https://internal"):

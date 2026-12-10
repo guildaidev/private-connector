@@ -15,8 +15,14 @@ from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
 from websockets.asyncio.client import ClientConnection, connect
-from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
+from websockets.exceptions import (
+    ConnectionClosed,
+    InvalidProxyStatus,
+    InvalidStatus,
+    WebSocketException,
+)
 
+from .forward_proxy import ForwardProxy, ProxyCredentialsError
 from .memory import MemoryBudget, MemoryReservation
 from .models import Delivery, ProtocolError, ProxyResponse
 from .protocol import MAX_FRAME_BYTES, MAX_IN_FLIGHT, STREAM_WINDOW, encode_response
@@ -38,7 +44,7 @@ class TunnelClient:
         base_url: str,
         credential: Callable[[], tuple[str, datetime]],
         ca_file: str | None = None,
-        forward_proxy: str | None = None,
+        forward_proxy: ForwardProxy | None = None,
         rotated: asyncio.Event | None = None,
         refresh_requested: asyncio.Event | None = None,
         target_names: tuple[str, ...] = (),
@@ -96,12 +102,17 @@ class TunnelClient:
             try:
                 if self._rotated:
                     self._rotated.clear()
+                proxy = (
+                    await self._forward_proxy.connection_url()
+                    if self._forward_proxy
+                    else None
+                )
                 async with GatewayConnection(
                     self._url,
                     ssl=self._ssl_context,
                     additional_headers={"Authorization": f"Bearer {token}"},
                     subprotocols=[DISCOVERY_SUBPROTOCOL],
-                    proxy=self._forward_proxy,
+                    proxy=proxy,
                     compression=None,
                     open_timeout=10,
                     close_timeout=5,
@@ -119,6 +130,10 @@ class TunnelClient:
                         )
                     finally:
                         self.connected = False
+            except ProxyCredentialsError as error:
+                disconnect_reason = str(error)
+            except InvalidProxyStatus as error:
+                disconnect_reason = f"proxy_http_{error.response.status_code}"
             except InvalidStatus as error:
                 disconnect_reason = f"gateway_http_{error.response.status_code}"
                 if 300 <= error.response.status_code < 400:
